@@ -57,7 +57,7 @@ abstract contract ZeroExSettlerHelpers is Assertion {
         slippage.minAmountOut = _readWord(input, 68);
     }
 
-    function _readWord(bytes memory data, uint256 offset) private pure returns (uint256 word) {
+    function _readWord(bytes memory data, uint256 offset) internal pure returns (uint256 word) {
         for (uint256 i; i < 32; ++i) {
             word = (word << 8) | uint8(data[offset + i]);
         }
