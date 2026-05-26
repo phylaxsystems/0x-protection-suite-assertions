@@ -9,10 +9,17 @@ import {
     ZeroExSettlerV2Snapshot,
     ZeroExSettlerV3Action,
     ZeroExSettlerV3Hop,
-    ZeroExSettlerV4FirstFill
+    ZeroExSettlerV4Fill
 } from "./ZeroExSettlerMainnetSwapIntrospectionCodec.sol";
 import {IZeroExUniV2PoolLike, IZeroExUniV3PoolLike, IZeroExUniV4PoolManagerLike} from "./ZeroExSettlerInterfaces.sol";
 import {ZeroExSettlerHelpers} from "./ZeroExSettlerHelpers.sol";
+
+struct ZeroExSettlerSwapIntrospectionState {
+    bytes32[] seenLegs;
+    PhEvm.Log[] v4SwapLogs;
+    uint256 seenCount;
+    uint256 nextV4SwapLogIndex;
+}
 
 /// @title ZeroExSettlerMainnetSwapIntrospectionHelpers
 /// @author Phylax Systems
@@ -23,6 +30,7 @@ abstract contract ZeroExSettlerMainnetSwapIntrospectionHelpers is ZeroExSettlerH
     uint256 internal constant BASIS = 10_000;
     uint256 internal constant Q96 = 2 ** 96;
     uint256 internal constant MAX_ACTIONS = 32;
+    uint256 internal constant MAX_TRACKED_SWAP_LEGS = 128;
     bytes32 internal constant UNI_V4_POOLS_SLOT = bytes32(uint256(6));
 
     address internal constant UNI_V3_FACTORY = 0x1F98431c8aD98523631AE4a59f267346ea31F984;
@@ -33,10 +41,9 @@ abstract contract ZeroExSettlerMainnetSwapIntrospectionHelpers is ZeroExSettlerH
     bytes32 internal constant UNI_V3_INIT_HASH = 0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54;
     bytes32 internal constant PANCAKE_V3_INIT_HASH = 0x6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2;
 
-    bytes4 internal constant V2_SWAP_SELECTOR = IZeroExUniV2PoolLike.swap.selector;
-    bytes4 internal constant V3_SWAP_SELECTOR = IZeroExUniV3PoolLike.swap.selector;
-    bytes4 internal constant V4_SWAP_SELECTOR = IZeroExUniV4PoolManagerLike.swap.selector;
     bytes4 internal constant V4_EXTSLOAD_SELECTOR = IZeroExUniV4PoolManagerLike.extsload.selector;
+    bytes32 internal constant V4_SWAP_SIG =
+        keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)");
 
     uint8 internal constant UNI_V3_FORK_ID = 0;
     uint8 internal constant PANCAKE_V3_FORK_ID = 1;
@@ -51,27 +58,61 @@ abstract contract ZeroExSettlerMainnetSwapIntrospectionHelpers is ZeroExSettlerH
         MAX_PRICE_IMPACT_BPS = maxPriceImpactBps_;
     }
 
-    function _assertMainnetActionsWithinPriceImpact(uint256 callStart, uint256 callEnd) internal view {
-        bytes[] memory actions = ph.callinputAt(callStart).actionsFromCallInput();
-        require(actions.length <= MAX_ACTIONS, "0xSettler: too many actions");
+    function _assertMainnetActionsWithinPriceImpact(uint256 callStart) internal view {
+        bytes memory callInput = ph.callinputAt(callStart);
+        uint256 actionsHead = callInput.actionsArrayHead();
+        uint256 actionCount = callInput.actionsLength(actionsHead);
+        require(actionCount <= MAX_ACTIONS, "0xSettler: too many actions");
 
-        for (uint256 i; i < actions.length; ++i) {
-            bytes4 selector = actions[i].selectorOf();
-            if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV2Action(selector)) {
-                _assertUniV2Action(actions[i], callStart, callEnd);
-            } else if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV3Action(selector)) {
-                _assertUniV3Action(actions[i], callStart, callEnd);
-            } else if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV4Action(selector)) {
-                _assertUniV4Action(actions[i], callStart, callEnd);
-            } else if (ZeroExSettlerMainnetSwapIntrospectionCodec.isKnownSkippedMainnetAction(selector)) {
-                continue;
-            }
+        ZeroExSettlerSwapIntrospectionState memory state = ZeroExSettlerSwapIntrospectionState({
+            seenLegs: new bytes32[](MAX_TRACKED_SWAP_LEGS),
+            v4SwapLogs: _uniV4SwapLogsForCall(callStart),
+            seenCount: 0,
+            nextV4SwapLogIndex: 0
+        });
+
+        for (uint256 i; i < actionCount; ++i) {
+            (uint256 actionStart, uint256 actionLength) = callInput.actionBounds(actionsHead, i);
+            _assertMainnetActionWithinPriceImpact(callInput, actionStart, actionLength, state, callStart);
         }
     }
 
-    function _assertUniV2Action(bytes memory action, uint256 callStart, uint256 callEnd) internal view {
-        callEnd;
-        ZeroExSettlerV2Action memory decoded = action.decodeUniV2Action();
+    function _assertMainnetActionWithinPriceImpact(
+        bytes memory callInput,
+        uint256 actionStart,
+        uint256 actionLength,
+        ZeroExSettlerSwapIntrospectionState memory state,
+        uint256 callStart
+    ) internal view {
+        bytes4 selector = callInput.selectorAt(actionStart, actionLength);
+        if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV2Action(selector)) {
+            ZeroExSettlerV2Action memory decoded = callInput.copySlice(actionStart, actionLength).decodeUniV2Action();
+            state.seenCount = _trackUniV2LegKey(state.seenLegs, state.seenCount, decoded);
+            _assertUniV2Action(decoded, callStart);
+        } else if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV3Action(selector)) {
+            ZeroExSettlerV3Action memory decoded = callInput.copySlice(actionStart, actionLength).decodeUniV3Action();
+            state.seenCount = _trackUniV3LegKeys(state.seenLegs, state.seenCount, decoded);
+            _assertUniV3Action(decoded, callStart);
+        } else if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV3VipAction(selector)) {
+            ZeroExSettlerV3Action memory decoded = callInput.copySlice(actionStart, actionLength).decodeUniV3VipAction();
+            state.seenCount = _trackUniV3LegKeys(state.seenLegs, state.seenCount, decoded);
+            _assertUniV3Action(decoded, callStart);
+        } else if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV4Action(selector)) {
+            ZeroExSettlerV4Fill[] memory fills = callInput.decodeUniV4FillsAt(actionStart, actionLength);
+            state.nextV4SwapLogIndex = _assertUniV4Fills(fills, state.v4SwapLogs, state.nextV4SwapLogIndex, callStart);
+        } else if (ZeroExSettlerMainnetSwapIntrospectionCodec.isUniV4VipAction(selector)) {
+            ZeroExSettlerV4Fill[] memory fills = callInput.decodeUniV4VipFillsAt(actionStart, actionLength);
+            state.nextV4SwapLogIndex = _assertUniV4Fills(fills, state.v4SwapLogs, state.nextV4SwapLogIndex, callStart);
+        } else if (!ZeroExSettlerMainnetSwapIntrospectionCodec.isKnownSkippedMainnetAction(selector)) {
+            revert("0xSettler: unknown mainnet action");
+        }
+    }
+
+    function _assertUniV2Action(ZeroExSettlerV2Action memory decoded, uint256 callStart) internal view {
+        if (decoded.bps == 0) {
+            return;
+        }
+
         ZeroExSettlerV2Snapshot memory snapshot = _readV2Snapshot(decoded.pool, _preCall(callStart));
         PhEvm.Log[] memory logs = _erc20LogsForCall(callStart);
 
@@ -101,9 +142,7 @@ abstract contract ZeroExSettlerMainnetSwapIntrospectionHelpers is ZeroExSettlerH
         snapshot.reserve1 = reserve1;
     }
 
-    function _assertUniV3Action(bytes memory action, uint256 callStart, uint256 callEnd) internal view {
-        callEnd;
-        ZeroExSettlerV3Action memory decoded = action.decodeUniV3Action();
+    function _assertUniV3Action(ZeroExSettlerV3Action memory decoded, uint256 callStart) internal view {
         if (decoded.bps == 0) {
             return;
         }
@@ -136,18 +175,33 @@ abstract contract ZeroExSettlerMainnetSwapIntrospectionHelpers is ZeroExSettlerH
         );
     }
 
-    function _assertUniV4Action(bytes memory action, uint256 callStart, uint256 callEnd) internal view {
-        callEnd;
-        ZeroExSettlerV4FirstFill memory fill = action.decodeUniV4FirstFill();
-        if (fill.key.token0 == address(0) || fill.key.token1 == address(0)) {
-            return;
-        }
+    function _assertUniV4Fills(
+        ZeroExSettlerV4Fill[] memory fills,
+        PhEvm.Log[] memory swapLogs,
+        uint256 nextSwapLogIndex,
+        uint256 callStart
+    ) internal view returns (uint256) {
+        for (uint256 i; i < fills.length; ++i) {
+            if (!_isCheckableUniV4Fill(fills[i])) {
+                continue;
+            }
 
-        PhEvm.Log[] memory logs = _erc20LogsForCall(callStart);
-        uint256 inputAmount = _transferValue(logs, fill.sellToken, address(0), MAINNET_UNI_V4_POOL_MANAGER);
-        uint256 outputAmount = _transferValue(logs, fill.buyToken, MAINNET_UNI_V4_POOL_MANAGER, address(0));
+            nextSwapLogIndex = _assertUniV4Fill(fills[i], swapLogs, nextSwapLogIndex, callStart);
+        }
+        return nextSwapLogIndex;
+    }
+
+    function _assertUniV4Fill(
+        ZeroExSettlerV4Fill memory fill,
+        PhEvm.Log[] memory swapLogs,
+        uint256 nextSwapLogIndex,
+        uint256 callStart
+    ) internal view returns (uint256) {
+        (uint256 logIndex, uint256 inputAmount, uint256 outputAmount) =
+            _findUniV4SwapLog(fillsPoolId(fill), fill.zeroForOne, swapLogs, nextSwapLogIndex);
         uint160 sqrtPriceX96 = _readV4SqrtPriceX96(fill.key, _preCall(callStart));
         _requireV3LikePriceWithinImpact(outputAmount, inputAmount, sqrtPriceX96, fill.zeroForOne);
+        return logIndex + 1;
     }
 
     function _requireV3LikePriceWithinImpact(
@@ -222,8 +276,72 @@ abstract contract ZeroExSettlerMainnetSwapIntrospectionHelpers is ZeroExSettlerH
         revert("0xSettler: unsupported UniV3 fork");
     }
 
+    function _trackUniV2LegKey(bytes32[] memory seenLegs, uint256 seenCount, ZeroExSettlerV2Action memory decoded)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (decoded.bps == 0) {
+            return seenCount;
+        }
+
+        return _trackUniqueLeg(seenLegs, seenCount, _uniV2LegKey(decoded));
+    }
+
+    function _trackUniV3LegKeys(bytes32[] memory seenLegs, uint256 seenCount, ZeroExSettlerV3Action memory decoded)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (decoded.bps == 0) {
+            return seenCount;
+        }
+
+        uint256 offset;
+        while (ZeroExSettlerMainnetSwapIntrospectionCodec.hasV3Hop(decoded.path, offset)) {
+            seenCount = _trackUniqueLeg(seenLegs, seenCount, _uniV3LegKey(decoded.path.decodeV3Hop(offset)));
+            offset = ZeroExSettlerMainnetSwapIntrospectionCodec.nextV3HopOffset(offset);
+        }
+        return seenCount;
+    }
+
+    function _trackUniqueLeg(bytes32[] memory seenLegs, uint256 seenCount, bytes32 key)
+        internal
+        pure
+        returns (uint256)
+    {
+        require(seenCount < seenLegs.length, "0xSettler: too many swap legs");
+        for (uint256 i; i < seenCount; ++i) {
+            require(seenLegs[i] != key, "0xSettler: ambiguous repeated swap leg");
+        }
+
+        seenLegs[seenCount] = key;
+        return seenCount + 1;
+    }
+
+    function _uniV2LegKey(ZeroExSettlerV2Action memory decoded) internal pure returns (bytes32) {
+        return keccak256(abi.encode("UNI_V2", decoded.pool, decoded.sellToken, decoded.zeroForOne));
+    }
+
+    function _uniV3LegKey(ZeroExSettlerV3Hop memory hop) internal pure returns (bytes32) {
+        (address token0, address token1) =
+            hop.inputToken < hop.outputToken ? (hop.inputToken, hop.outputToken) : (hop.outputToken, hop.inputToken);
+        return keccak256(
+            abi.encode("UNI_V3", _deriveV3Pool(hop.forkId, token0, token1, hop.poolId), hop.inputToken, hop.outputToken)
+        );
+    }
+
+    function _isCheckableUniV4Fill(ZeroExSettlerV4Fill memory fill) internal pure returns (bool) {
+        return fill.bps != 0 && fill.sellToken != address(0) && fill.buyToken != address(0);
+    }
+
     function _erc20LogsForCall(uint256 callId) internal view returns (PhEvm.Log[] memory logs) {
         PhEvm.LogQuery memory query = PhEvm.LogQuery({emitter: address(0), signature: ERC20_TRANSFER_SIG});
+        return ph.getLogsForCall(query, callId);
+    }
+
+    function _uniV4SwapLogsForCall(uint256 callId) internal view returns (PhEvm.Log[] memory logs) {
+        PhEvm.LogQuery memory query = PhEvm.LogQuery({emitter: MAINNET_UNI_V4_POOL_MANAGER, signature: V4_SWAP_SIG});
         return ph.getLogsForCall(query, callId);
     }
 
@@ -244,5 +362,41 @@ abstract contract ZeroExSettlerMainnetSwapIntrospectionHelpers is ZeroExSettlerH
                 value += abi.decode(logs[i].data, (uint256));
             }
         }
+    }
+
+    function _findUniV4SwapLog(bytes32 poolId, bool zeroForOne, PhEvm.Log[] memory swapLogs, uint256 startIndex)
+        internal
+        pure
+        returns (uint256 logIndex, uint256 inputAmount, uint256 outputAmount)
+    {
+        for (uint256 i = startIndex; i < swapLogs.length; ++i) {
+            if (swapLogs[i].topics.length < 2 || swapLogs[i].topics[1] != poolId) {
+                continue;
+            }
+
+            (int128 amount0, int128 amount1,,,,) =
+                abi.decode(swapLogs[i].data, (int128, int128, uint160, uint128, int24, uint24));
+            if (zeroForOne) {
+                return (i, _negativeMagnitude(amount0), _positiveMagnitude(amount1));
+            }
+            return (i, _negativeMagnitude(amount1), _positiveMagnitude(amount0));
+        }
+
+        revert("0xSettler: missing UniV4 swap log");
+    }
+
+    function fillsPoolId(ZeroExSettlerV4Fill memory fill) internal pure returns (bytes32) {
+        return
+            keccak256(abi.encode(fill.key.token0, fill.key.token1, fill.key.fee, fill.key.tickSpacing, fill.key.hooks));
+    }
+
+    function _negativeMagnitude(int128 value) internal pure returns (uint256) {
+        require(value < 0, "0xSettler: invalid UniV4 swap delta");
+        return uint256(-int256(value));
+    }
+
+    function _positiveMagnitude(int128 value) internal pure returns (uint256) {
+        require(value > 0, "0xSettler: invalid UniV4 swap delta");
+        return uint256(int256(value));
     }
 }

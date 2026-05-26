@@ -20,7 +20,7 @@ contract ZeroExSettlerMainnetSwapIntrospectionAssertion is ZeroExSettlerMainnetS
 
     /// @notice Registers taker-submitted and meta-transaction Settler entry points.
     /// @dev Runs call-scoped so each internal swap call can be matched to the exact settlement
-    ///      execution and read through pre/post-call forks.
+    ///      execution and compared against pre-call venue state.
     function triggers() external view override {
         registerFnCallTrigger(this.assertMainnetSwapLegsWithinPriceImpact.selector, IZeroExSettlerLike.execute.selector);
         registerFnCallTrigger(
@@ -37,6 +37,6 @@ contract ZeroExSettlerMainnetSwapIntrospectionAssertion is ZeroExSettlerMainnetS
     function assertMainnetSwapLegsWithinPriceImpact() external view {
         PhEvm.TriggerContext memory ctx = ph.context();
         _requireConfiguredSettlerIsAdopter();
-        _assertMainnetActionsWithinPriceImpact(ctx.callStart, ctx.callEnd);
+        _assertMainnetActionsWithinPriceImpact(ctx.callStart);
     }
 }

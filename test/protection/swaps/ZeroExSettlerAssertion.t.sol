@@ -10,7 +10,12 @@ import {
 } from "../../../src/protection/swaps/examples/ZeroExSettlerMainnetSwapIntrospectionAssertion.sol";
 
 import {ERC20Mock} from "../../fixtures/swaps/ERC20Mock.sol";
-import {MockZeroExSettler, MockZeroExSettlerSlippage} from "../../fixtures/swaps/MockZeroExSettler.sol";
+import {
+    MockPermitTransferFrom,
+    MockTokenPermissions,
+    MockZeroExSettler,
+    MockZeroExSettlerSlippage
+} from "../../fixtures/swaps/MockZeroExSettler.sol";
 import {MockZeroExSettlerRegistry} from "../../fixtures/swaps/MockZeroExSettlerRegistry.sol";
 import {MockUniV2Pair} from "../../fixtures/swaps/MockUniV2Pair.sol";
 import {MockUniV3Pool} from "../../fixtures/swaps/MockUniV3Pool.sol";
@@ -33,10 +38,19 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
     bytes4 internal constant UNISWAPV3_ACTION = bytes4(keccak256("UNISWAPV3(address,uint256,bytes,uint256)"));
     bytes4 internal constant UNISWAPV4_ACTION =
         bytes4(keccak256("UNISWAPV4(address,address,uint256,bool,uint256,uint256,bytes,uint256)"));
+    bytes4 internal constant UNISWAPV3_VIP_ACTION =
+        bytes4(keccak256("UNISWAPV3_VIP(address,((address,uint256),uint256,uint256),bytes,bytes,uint256)"));
+    bytes4 internal constant UNISWAPV4_VIP_ACTION = bytes4(
+        keccak256("UNISWAPV4_VIP(address,((address,uint256),uint256,uint256),bool,uint256,uint256,bytes,bytes,uint256)")
+    );
+    bytes4 internal constant RFQ_ACTION =
+        bytes4(keccak256("RFQ(address,((address,uint256),uint256,uint256),address,bytes,address,uint256)"));
+    bytes4 internal constant CHECK_SLIPPAGE_ACTION = bytes4(keccak256("CHECK_SLIPPAGE(bool)"));
     bytes4 internal constant BASIC_ACTION = bytes4(keccak256("BASIC(address,uint256,address,uint256,bytes)"));
 
     ERC20Mock internal token;
     ERC20Mock internal sellToken;
+    ERC20Mock internal thirdToken;
     MockZeroExSettler internal settler;
     MockZeroExSettlerRegistry internal registry;
     MockUniV2Pair internal uniV2Pair;
@@ -46,12 +60,14 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
     function setUp() public {
         token = new ERC20Mock();
         sellToken = new ERC20Mock();
+        thirdToken = new ERC20Mock();
         settler = new MockZeroExSettler();
         registry = new MockZeroExSettlerRegistry();
         uniV2Pair = new MockUniV2Pair(address(sellToken), address(token));
         registry.setOwnerOf(TAKER_SUBMITTED_FEATURE, address(settler));
         token.mint(address(settler), 1_000 ether);
         sellToken.mint(address(settler), 1_000 ether);
+        thirdToken.mint(address(settler), 1_000 ether);
         sellToken.mint(address(uniV2Pair), 10_000 ether);
         token.mint(address(uniV2Pair), 10_000 ether);
         uniV2Pair.setReserves(10_000 ether, 10_000 ether);
@@ -87,14 +103,34 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
         return MockZeroExSettlerSlippage({recipient: payable(recipient), buyToken: address(0), minAmountOut: 0});
     }
 
+    function _permit(address permittedToken) internal pure returns (MockPermitTransferFrom memory) {
+        return MockPermitTransferFrom({
+            permitted: MockTokenPermissions({token: permittedToken, amount: 100 ether}), nonce: 0, deadline: 0
+        });
+    }
+
     function _singleAction(bytes memory action) internal pure returns (bytes[] memory actions) {
         actions = new bytes[](1);
         actions[0] = action;
     }
 
+    function _twoActions(bytes memory firstAction, bytes memory secondAction)
+        internal
+        pure
+        returns (bytes[] memory actions)
+    {
+        actions = new bytes[](2);
+        actions[0] = firstAction;
+        actions[1] = secondAction;
+    }
+
     function _uniV2Action(address pool) internal view returns (bytes memory) {
+        return _uniV2ActionWithBps(pool, 10_000);
+    }
+
+    function _uniV2ActionWithBps(address pool, uint256 bps) internal view returns (bytes memory) {
         return abi.encodeWithSelector(
-            UNISWAPV2_ACTION, address(settler), address(sellToken), uint256(10_000), pool, uint24(1), uint256(0)
+            UNISWAPV2_ACTION, address(settler), address(sellToken), bps, pool, uint24(1), uint256(0)
         );
     }
 
@@ -103,22 +139,25 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
         return abi.encodeWithSelector(UNISWAPV3_ACTION, address(settler), uint256(10_000), path, uint256(0));
     }
 
+    function _uniV3VipAction(address inputToken, address outputToken, uint24 poolId)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes memory path = abi.encodePacked(inputToken, uint8(0), poolId, uint160(0), outputToken);
+        return abi.encodeWithSelector(UNISWAPV3_VIP_ACTION, address(settler), _permit(inputToken), path, "", uint256(0));
+    }
+
     function _uniV4Action(MockUniV4PoolManager.PoolKey memory key, MockUniV4PoolManager.SwapParams memory params)
         internal
         view
         returns (bytes memory)
     {
-        params;
-        bytes memory fills = abi.encodePacked(
-            uint16(10_000),
-            uint160(0),
-            uint8(1),
-            key.token1,
-            key.fee,
-            uint24(uint32(int32(key.tickSpacing))),
-            key.hooks,
-            uint24(0)
-        );
+        bytes memory fills = _uniV4FillWithBuyToken(key, params);
+        return _uniV4ActionFromFills(fills);
+    }
+
+    function _uniV4ActionFromFills(bytes memory fills) internal view returns (bytes memory) {
         return abi.encodeWithSelector(
             UNISWAPV4_ACTION,
             address(settler),
@@ -129,6 +168,65 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
             uint256(1),
             fills,
             uint256(0)
+        );
+    }
+
+    function _uniV4VipAction(MockUniV4PoolManager.PoolKey memory key, MockUniV4PoolManager.SwapParams memory params)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes memory fills = _uniV4FillWithBuyToken(key, params);
+        return abi.encodeWithSelector(
+            UNISWAPV4_VIP_ACTION,
+            address(settler),
+            _permit(address(sellToken)),
+            false,
+            uint256(0),
+            uint256(1),
+            fills,
+            "",
+            uint256(0)
+        );
+    }
+
+    function _uniV4FillWithBuyToken(
+        MockUniV4PoolManager.PoolKey memory key,
+        MockUniV4PoolManager.SwapParams memory params
+    ) internal pure returns (bytes memory) {
+        return _uniV4Fill(uint8(1), abi.encodePacked(params.zeroForOne ? key.token1 : key.token0), key, params);
+    }
+
+    function _uniV4FillSameTokens(
+        MockUniV4PoolManager.PoolKey memory key,
+        MockUniV4PoolManager.SwapParams memory params
+    ) internal pure returns (bytes memory) {
+        return _uniV4Fill(uint8(0), new bytes(0), key, params);
+    }
+
+    function _uniV4FillNextHop(MockUniV4PoolManager.PoolKey memory key, MockUniV4PoolManager.SwapParams memory params)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return _uniV4Fill(uint8(2), abi.encodePacked(params.zeroForOne ? key.token1 : key.token0), key, params);
+    }
+
+    function _uniV4Fill(
+        uint8 packingKey,
+        bytes memory packedTokens,
+        MockUniV4PoolManager.PoolKey memory key,
+        MockUniV4PoolManager.SwapParams memory params
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            uint16(10_000),
+            params.sqrtPriceLimitX96,
+            packingKey,
+            packedTokens,
+            key.fee,
+            uint24(uint32(int32(key.tickSpacing))),
+            key.hooks,
+            uint24(0)
         );
     }
 
@@ -241,6 +339,12 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
         settler.execute(_emptySlippage(), _singleAction(_uniV2Action(address(uniV2Pair))), bytes32(0));
     }
 
+    /// @notice Explicit no-op Uni V2 actions are skipped like zero-bps Uni V3/V4 actions.
+    function testMainnetUniV2ZeroBpsActionSkips() public {
+        _armSwapIntrospection(9_000);
+        settler.execute(_emptySlippage(), _singleAction(_uniV2ActionWithBps(address(uniV2Pair), 0)), bytes32(0));
+    }
+
     /// @notice Supported Uni V2 legs trip when output is below the configured floor.
     function testMainnetUniV2PriceImpactTrips() public {
         settler.setSwapAmounts(100 ether, 5 ether);
@@ -248,6 +352,25 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
         _armSwapIntrospection(9_000);
         vm.expectRevert(bytes("0xSettler: intermediate price impact too high"));
         settler.execute(_emptySlippage(), _singleAction(_uniV2Action(address(uniV2Pair))), bytes32(0));
+    }
+
+    /// @notice Repeated pool legs are rejected because aggregate log accounting cannot distinguish them.
+    function testMainnetUniV2RepeatedPoolLegCannotBeMaskedByLaterOutput() public {
+        uint256[] memory sellAmounts = new uint256[](2);
+        uint256[] memory buyAmounts = new uint256[](2);
+        sellAmounts[0] = 100 ether;
+        sellAmounts[1] = 100 ether;
+        buyAmounts[0] = 5 ether;
+        buyAmounts[1] = 195 ether;
+        settler.setSwapAmountSequence(sellAmounts, buyAmounts);
+
+        _armSwapIntrospection(9_000);
+        vm.expectRevert(bytes("0xSettler: ambiguous repeated swap leg"));
+        settler.execute(
+            _emptySlippage(),
+            _twoActions(_uniV2Action(address(uniV2Pair)), _uniV2Action(address(uniV2Pair))),
+            bytes32(0)
+        );
     }
 
     /// @notice Supported Uni V3 mainnet-fork legs pass when execution clears the configured floor.
@@ -274,6 +397,33 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
         vm.expectRevert(bytes("0xSettler: intermediate price impact too high"));
         settler.execute(
             _emptySlippage(), _singleAction(_uniV3Action(address(sellToken), address(token), poolId)), bytes32(0)
+        );
+    }
+
+    /// @notice Uni V3 VIP legs are checked rather than skipped.
+    function testMainnetUniV3VipPriceImpactPasses() public {
+        uint24 poolId = 500;
+        address pool = _deriveUniV3Pool(address(sellToken), address(token), poolId);
+        _etchUniV3Pool(pool, 98 ether);
+        settler.setSwapAmounts(100 ether, 98 ether);
+
+        _armSwapIntrospection(9_000);
+        settler.execute(
+            _emptySlippage(), _singleAction(_uniV3VipAction(address(sellToken), address(token), poolId)), bytes32(0)
+        );
+    }
+
+    /// @notice Uni V3 VIP legs trip when output is below the configured floor.
+    function testMainnetUniV3VipPriceImpactTrips() public {
+        uint24 poolId = 500;
+        address pool = _deriveUniV3Pool(address(sellToken), address(token), poolId);
+        _etchUniV3Pool(pool, 5 ether);
+        settler.setSwapAmounts(100 ether, 5 ether);
+
+        _armSwapIntrospection(9_000);
+        vm.expectRevert(bytes("0xSettler: intermediate price impact too high"));
+        settler.execute(
+            _emptySlippage(), _singleAction(_uniV3VipAction(address(sellToken), address(token), poolId)), bytes32(0)
         );
     }
 
@@ -308,6 +458,128 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
         settler.execute(_emptySlippage(), _singleAction(_uniV4Action(key, params)), bytes32(0));
     }
 
+    /// @notice Uni V4 VIP PoolManager swap calls are checked rather than skipped.
+    function testMainnetUniV4VipPriceImpactPasses() public {
+        MockUniV4PoolManager.PoolKey memory key = MockUniV4PoolManager.PoolKey({
+            token0: address(sellToken), token1: address(token), fee: 3000, tickSpacing: 60, hooks: address(0)
+        });
+        MockUniV4PoolManager.SwapParams memory params = MockUniV4PoolManager.SwapParams({
+            zeroForOne: true, amountSpecified: -int256(100 ether), sqrtPriceLimitX96: 0
+        });
+        _etchUniV4PoolManager(_uniV4Slot0Slot(key), 98 ether);
+        settler.setSwapAmounts(100 ether, 98 ether);
+
+        _armSwapIntrospection(9_000);
+        settler.execute(_emptySlippage(), _singleAction(_uniV4VipAction(key, params)), bytes32(0));
+    }
+
+    /// @notice Uni V4 VIP PoolManager swap calls trip when output is below the configured floor.
+    function testMainnetUniV4VipPriceImpactTrips() public {
+        MockUniV4PoolManager.PoolKey memory key = MockUniV4PoolManager.PoolKey({
+            token0: address(sellToken), token1: address(token), fee: 3000, tickSpacing: 60, hooks: address(0)
+        });
+        MockUniV4PoolManager.SwapParams memory params = MockUniV4PoolManager.SwapParams({
+            zeroForOne: true, amountSpecified: -int256(100 ether), sqrtPriceLimitX96: 0
+        });
+        _etchUniV4PoolManager(_uniV4Slot0Slot(key), 5 ether);
+        settler.setSwapAmounts(100 ether, 5 ether);
+
+        _armSwapIntrospection(9_000);
+        vm.expectRevert(bytes("0xSettler: intermediate price impact too high"));
+        settler.execute(_emptySlippage(), _singleAction(_uniV4VipAction(key, params)), bytes32(0));
+    }
+
+    /// @notice Repeated V4 PoolManager legs pass when each swap clears the configured floor.
+    function testMainnetUniV4RepeatedTokenPairPassesWithPerSwapDeltas() public {
+        MockUniV4PoolManager.PoolKey memory key = MockUniV4PoolManager.PoolKey({
+            token0: address(sellToken), token1: address(token), fee: 3000, tickSpacing: 60, hooks: address(0)
+        });
+        MockUniV4PoolManager.SwapParams memory params = MockUniV4PoolManager.SwapParams({
+            zeroForOne: true, amountSpecified: -int256(100 ether), sqrtPriceLimitX96: 0
+        });
+        _etchUniV4PoolManager(_uniV4Slot0Slot(key), 98 ether);
+        settler.setSwapAmounts(100 ether, 98 ether);
+
+        _armSwapIntrospection(9_000);
+        settler.execute(_emptySlippage(), _twoActions(_uniV4Action(key, params), _uniV4Action(key, params)), bytes32(0));
+    }
+
+    /// @notice Repeated V4 fills are checked individually, so later good output cannot mask a bad leg.
+    function testMainnetUniV4RepeatedFillCannotBeMaskedByLaterOutput() public {
+        MockUniV4PoolManager.PoolKey memory key = MockUniV4PoolManager.PoolKey({
+            token0: address(sellToken), token1: address(token), fee: 3000, tickSpacing: 60, hooks: address(0)
+        });
+        MockUniV4PoolManager.SwapParams memory params = MockUniV4PoolManager.SwapParams({
+            zeroForOne: true, amountSpecified: -int256(100 ether), sqrtPriceLimitX96: 0
+        });
+        _etchUniV4PoolManager(_uniV4Slot0Slot(key), 98 ether);
+
+        uint256[] memory sellAmounts = new uint256[](2);
+        uint256[] memory buyAmounts = new uint256[](2);
+        sellAmounts[0] = 100 ether;
+        sellAmounts[1] = 100 ether;
+        buyAmounts[0] = 0;
+        buyAmounts[1] = 0;
+        settler.setSwapAmountSequence(sellAmounts, buyAmounts);
+
+        address[] memory outputTokens = new address[](2);
+        uint256[] memory amountsOut = new uint256[](2);
+        outputTokens[0] = address(token);
+        outputTokens[1] = address(token);
+        amountsOut[0] = 5 ether;
+        amountsOut[1] = 195 ether;
+        MockUniV4PoolManager(MAINNET_UNI_V4_POOL_MANAGER).setOutputSequence(outputTokens, amountsOut);
+
+        bytes memory fills = bytes.concat(_uniV4FillWithBuyToken(key, params), _uniV4FillSameTokens(key, params));
+
+        _armSwapIntrospection(9_000);
+        vm.expectRevert(bytes("0xSettler: intermediate price impact too high"));
+        settler.execute(_emptySlippage(), _singleAction(_uniV4ActionFromFills(fills)), bytes32(0));
+    }
+
+    /// @notice Multi-hop V4 fills are decoded from the full fill stream and each hop is priced.
+    function testMainnetUniV4MultiHopSecondFillTrips() public {
+        MockUniV4PoolManager.PoolKey memory firstKey = MockUniV4PoolManager.PoolKey({
+            token0: address(sellToken), token1: address(token), fee: 3000, tickSpacing: 60, hooks: address(0)
+        });
+        MockUniV4PoolManager.PoolKey memory secondKey = MockUniV4PoolManager.PoolKey({
+            token0: address(token), token1: address(thirdToken), fee: 3000, tickSpacing: 60, hooks: address(0)
+        });
+        MockUniV4PoolManager.SwapParams memory firstParams = MockUniV4PoolManager.SwapParams({
+            zeroForOne: true, amountSpecified: -int256(100 ether), sqrtPriceLimitX96: 0
+        });
+        MockUniV4PoolManager.SwapParams memory secondParams = MockUniV4PoolManager.SwapParams({
+            zeroForOne: true, amountSpecified: -int256(98 ether), sqrtPriceLimitX96: 0
+        });
+
+        _etchUniV4PoolManager(_uniV4Slot0Slot(firstKey), 98 ether);
+        MockUniV4PoolManager(MAINNET_UNI_V4_POOL_MANAGER).setExtsload(_uniV4Slot0Slot(secondKey), bytes32(uint256(Q96)));
+
+        uint256[] memory sellAmounts = new uint256[](2);
+        uint256[] memory buyAmounts = new uint256[](2);
+        sellAmounts[0] = 100 ether;
+        sellAmounts[1] = 98 ether;
+        buyAmounts[0] = 0;
+        buyAmounts[1] = 0;
+        settler.setSwapAmountSequence(sellAmounts, buyAmounts);
+
+        address[] memory outputTokens = new address[](2);
+        uint256[] memory amountsOut = new uint256[](2);
+        outputTokens[0] = address(token);
+        outputTokens[1] = address(thirdToken);
+        amountsOut[0] = 98 ether;
+        amountsOut[1] = 5 ether;
+        MockUniV4PoolManager(MAINNET_UNI_V4_POOL_MANAGER).setOutputSequence(outputTokens, amountsOut);
+        thirdToken.mint(MAINNET_UNI_V4_POOL_MANAGER, 1_000 ether);
+
+        bytes memory fills =
+            bytes.concat(_uniV4FillWithBuyToken(firstKey, firstParams), _uniV4FillNextHop(secondKey, secondParams));
+
+        _armSwapIntrospection(9_000);
+        vm.expectRevert(bytes("0xSettler: intermediate price impact too high"));
+        settler.execute(_emptySlippage(), _singleAction(_uniV4ActionFromFills(fills)), bytes32(0));
+    }
+
     /// @notice Known but unsupported mainnet action models are explicitly skipped in v1.
     function testMainnetUnsupportedActionSkips() public {
         bytes memory basicAction =
@@ -315,5 +587,25 @@ contract ZeroExSettlerAssertionTest is Test, CredibleTest {
 
         _armSwapIntrospection(9_000);
         settler.execute(_emptySlippage(), _singleAction(basicAction), bytes32(0));
+    }
+
+    /// @notice Current mainnet non-swap actions that cannot be priced are skipped explicitly.
+    function testMainnetKnownNonSwapActionsSkip() public {
+        bytes memory checkSlippageAction = abi.encodeWithSelector(CHECK_SLIPPAGE_ACTION, false);
+        bytes memory rfqAction = abi.encodeWithSelector(
+            RFQ_ACTION, address(settler), _permit(address(sellToken)), makeAddr("maker"), "", address(sellToken), 0
+        );
+
+        _armSwapIntrospection(9_000);
+        settler.execute(_emptySlippage(), _twoActions(checkSlippageAction, rfqAction), bytes32(0));
+    }
+
+    /// @notice Unknown action selectors fail closed so upstream action drift is visible.
+    function testMainnetUnknownActionTrips() public {
+        bytes memory unknownAction = abi.encodeWithSelector(bytes4(keccak256("UNKNOWN_ACTION()")));
+
+        _armSwapIntrospection(9_000);
+        vm.expectRevert(bytes("0xSettler: unknown mainnet action"));
+        settler.execute(_emptySlippage(), _singleAction(unknownAction), bytes32(0));
     }
 }
